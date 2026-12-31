@@ -10,6 +10,8 @@ const UA = "Mozilla/5.0 (X11; Linux x86_64; rv:130.0) Gecko/20100101 Firefox/130
 
 let jsonMode = process.env.NXDL_JSON === "1";
 const log = (...a) => console.error("[nxdl-browser]", ...a);
+// Shells expand "~" in arguments, but nothing does for paths in batch files.
+const resolveDir = (d) => path.resolve(d.replace(/^~(?=$|\/)/, HOME));
 const sleep = (s) => new Promise((r) => setTimeout(r, s * 1000));
 
 function die(msg, code = 1) {
@@ -77,14 +79,18 @@ async function fetchDirect(href, outDir) {
 function parseLine(line, defaultOut) {
   const toks = line.trim().split(/\s+/).filter(Boolean);
   if (!toks.length || toks[0].startsWith("#")) return null;
+  return parseTokens(toks, defaultOut);
+}
+
+function parseTokens(toks, defaultOut) {
   if (/^https?:\/\//.test(toks[0])) {
-    return { target: toks[0], outDir: toks[1] || defaultOut, label: toks[0] };
+    return { target: toks[0], outDir: resolveDir(toks[1] || defaultOut), label: toks[0] };
   }
   const [game, mod, third, fourth] = toks;
-  if (!game || !mod) throw new Error("bad line: " + line);
+  if (!game || !mod) throw new Error("bad target: " + toks.join(" "));
   let file = null, out = null;
   if (third && /^\d+$/.test(third)) { file = third; out = fourth; } else { out = third; }
-  return { game, mod, file, outDir: out || defaultOut, label: `${game}/${mod}${file ? "/" + file : ""}` };
+  return { game, mod, file, outDir: resolveDir(out || defaultOut), label: `${game}/${mod}${file ? "/" + file : ""}` };
 }
 
 function parseArgs(argv) {
@@ -111,7 +117,7 @@ function parseArgs(argv) {
       if (job) jobs.push(job);
     }
   } else if (positionals.length) {
-    jobs.push(parseLine(positionals.join(" "), DEFAULT_OUT));
+    jobs.push(parseTokens(positionals, DEFAULT_OUT));
   } else {
     usage();
     process.exit(1);
@@ -166,33 +172,31 @@ async function downloadOne(page, job, cdp) {
     return best;
   };
 
-  let stable = null, last = null, count = 0;
+  // If no download has started by this point, use the page's manual link.
+  const manualLink = page.locator('a:has-text("Start download manually")').first();
+  const fallbackAt = Date.now() + Math.min(30000, TIMEOUT / 2);
+  const started = () => fs.readdirSync(outDir).some((f) => !before.has(f));
+
+  let last = null, count = 0;
   while (Date.now() < deadline) {
     const c = newest();
     if (c) {
       if (last && c.p === last.p && c.size === last.size) count++;
       else count = 0;
       last = c;
-      if (count >= 2) { stable = c.p; break; }
+      if (count >= 2) return c.p;
+    } else if (Date.now() >= fallbackAt && !started() && (await manualLink.count())) {
+      const href = await manualLink.getAttribute("href").catch(() => null);
+      if (href && /^https?:\/\//.test(href)) {
+        log("no download started; fetching the manual link");
+        return await fetchDirect(href, outDir);
+      }
     }
     await page.waitForTimeout(1000);
   }
-  if (stable) return stable;
-
-  const manualLink = page.locator('a:has-text("Start download manually")').first();
-  let href = null;
-  while (Date.now() < deadline) {
-    if (await manualLink.count()) {
-      const h = await manualLink.getAttribute("href").catch(() => null);
-      if (h && /^https?:\/\//.test(h)) { href = h; break; }
-    }
-    await page.waitForTimeout(1000);
-  }
-  if (href) {
-    log("cdn url: " + href);
-    return await fetchDirect(href, outDir);
-  }
-  throw new Error("timeout: no file downloaded");
+  const err = new Error("timeout: no file downloaded");
+  err.exitCode = 2;
+  throw err;
 }
 
 async function main() {
@@ -210,6 +214,7 @@ async function main() {
 
   const results = [];
   let failed = 0;
+  let exitCode = 0;
   for (const job of jobs) {
     try {
       const saved = await downloadOne(page, job, cdp);
@@ -218,6 +223,7 @@ async function main() {
       if (!jsonMode) console.log("SAVED " + saved);
     } catch (e) {
       failed++;
+      exitCode = jobs.length === 1 ? e?.exitCode || 1 : 1;
       const msg = e?.message || String(e);
       results.push({ target: job.label, ok: false, error: msg });
       log("failed " + job.label + ": " + msg);
@@ -237,7 +243,7 @@ async function main() {
   } else if (jobs.length > 1) {
     log(`done: ${results.length - failed}/${results.length} ok`);
   }
-  process.exit(failed ? 1 : 0);
+  process.exit(exitCode);
 }
 
 main().catch((e) => {

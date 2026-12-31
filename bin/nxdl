@@ -3,7 +3,7 @@ set -euo pipefail
 
 API_BASE="${NEXUS_API_BASE:-https://api.nexusmods.com/v1}"
 APP_NAME="nxdl"
-APP_VER="0.1.0"
+APP_VER="1.0.0"
 KEY_FILE="${NEXUS_KEY_FILE:-$HOME/.config/nexus-dl/key}"
 DL_DIR="${NXDL_DL_DIR:-$HOME/Downloads}"
 LOG_FILE="${NXDL_LOG:-$HOME/.cache/nxdl/nxm.log}"
